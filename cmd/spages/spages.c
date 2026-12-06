@@ -1,11 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <curl/curl.h>
 #include <errno.h>
 #include <limits.h>
+#include <openssl/ssl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #define RESPONSE_MAX (2 * 1024 * 1024)
@@ -375,6 +378,101 @@ static char *url_path(CURL *c, const char *prefix, const char *slug) {
   return path;
 }
 
+/* Keep libcurl's redirect, method and credential handling. Inspect Location
+ * before libcurl can connect to its target, using the same URL parser. */
+struct transport_policy {
+  CURL *curl;
+  int https_seen;
+};
+
+static int allowed_url(CURLU *url, int *https_seen) {
+  char *scheme = NULL, *host = NULL;
+  int ok = 0;
+  if (curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) ||
+      curl_url_get(url, CURLUPART_HOST, &host, 0))
+    goto done;
+  if (!strcmp(scheme, "https")) {
+    *https_seen = 1;
+    ok = 1;
+  } else if (!strcmp(scheme, "http") && !*https_seen) {
+    struct in_addr v4;
+    /* URL API brackets IPv6 literals; do not trust DNS names as loopback. */
+    ok = !strcmp(host, "[::1]") || (inet_pton(AF_INET, host, &v4) == 1 &&
+                                    (ntohl(v4.s_addr) >> 24) == 127);
+  }
+done:
+  curl_free(scheme);
+  curl_free(host);
+  return ok;
+}
+
+static size_t transport_header(char *data, size_t size, size_t nmemb, void *u) {
+  struct transport_policy *policy = u;
+  size_t n = size * nmemb;
+  long code = 0;
+  if (size && n / size != nmemb)
+    return 0;
+  if (n < 9 || strncasecmp(data, "Location:", 9))
+    return n;
+  if (curl_easy_getinfo(policy->curl, CURLINFO_RESPONSE_CODE, &code))
+    return 0;
+  if (code < 300 || code >= 400)
+    return n;
+  const char *start = data + 9, *end = data + n;
+  while (start < end && (*start == ' ' || *start == '\t'))
+    start++;
+  while (end > start && isspace((unsigned char)end[-1]))
+    end--;
+  if (start == end)
+    return n;
+  char *location = xstrndup(start, (size_t)(end - start));
+  char *current = NULL;
+  CURLU *url = curl_url();
+  int ok = url &&
+           !curl_easy_getinfo(policy->curl, CURLINFO_EFFECTIVE_URL, &current) &&
+           current && !curl_url_set(url, CURLUPART_URL, current, 0) &&
+           !curl_url_set(url, CURLUPART_URL, location,
+                         CURLU_URLENCODE | CURLU_ALLOW_SPACE) &&
+           allowed_url(url, &policy->https_seen);
+  curl_url_cleanup(url);
+  free(location);
+  if (!ok)
+    fputs("spages: redirect requires HTTPS; HTTP is only allowed on numeric "
+          "loopback before HTTPS\n",
+          stderr);
+  return ok ? n : 0;
+}
+
+/* libcurl invokes this for origin and HTTPS proxy contexts. Group selection
+ * has no separate proxy setopt, so enforce it on both actual TLS contexts. */
+static CURLcode transport_tls(CURL *curl, void *ctx, void *u) {
+  (void)curl;
+  (void)u;
+  if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) ||
+      !SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) ||
+      !SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768")) {
+    fputs("spages: TLS requires OpenSSL 3.5+ with X25519MLKEM768 support\n",
+          stderr);
+    return CURLE_SSL_CIPHER;
+  }
+  return CURLE_OK;
+}
+
+static int transport_preflight(void) {
+  const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+  if (!v || v->version_num < 0x075800 || !v->ssl_version ||
+      strncmp(v->ssl_version, "OpenSSL/", 8) ||
+      OpenSSL_version_num() < 0x30500000L) {
+    fputs("spages: requires libcurl 7.88+ with the OpenSSL 3.5+ backend\n",
+          stderr);
+    return 0;
+  }
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  int ok = ctx && transport_tls(NULL, ctx, NULL) == CURLE_OK;
+  SSL_CTX_free(ctx);
+  return ok;
+}
+
 static int req(const char *method, const char *path, const char *body,
                struct buf *out) {
   char *base = envcfg("SPAGES_URL", "url");
@@ -403,23 +501,70 @@ static int req(const char *method, const char *path, const char *body,
   if (!h)
     die_oom();
 
-  curl_easy_setopt(c, CURLOPT_URL, url);
-  curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
-  curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, cb);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
-  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
-  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
-  curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-  if (body)
-    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
-
-  CURLcode rc = curl_easy_perform(c);
+  CURLcode rc = CURLE_OK;
   long code = 0;
-  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+  struct transport_policy policy = {c, 0};
+  CURLU *parsed = curl_url();
+  int allowed = parsed && !curl_url_set(parsed, CURLUPART_URL, url, 0) &&
+                allowed_url(parsed, &policy.https_seen);
+  curl_url_cleanup(parsed);
+  char *no_proxy = NULL;
+  if (!allowed) {
+    fputs("spages: URL requires HTTPS or numeric loopback HTTP\n", stderr);
+    rc = CURLE_UNSUPPORTED_PROTOCOL;
+    goto done;
+  }
+  if (!transport_preflight()) {
+    rc = CURLE_NOT_BUILT_IN;
+    goto done;
+  }
+  /* A remote proxy must never receive a loopback HTTP bearer request. Retain
+   * operator bypasses for other destinations, including after redirects. */
+  const char *bypass = getenv("no_proxy");
+  if (!bypass)
+    bypass = getenv("NO_PROXY");
+  no_proxy = xasprintf2(bypass ? bypass : "", ",127.0.0.0/8,::1");
+
+#define SETOPT(option, value)                                                  \
+  do {                                                                         \
+    rc = curl_easy_setopt(c, option, value);                                   \
+    if (rc) {                                                                  \
+      fprintf(stderr, "spages: required %s failed: %s\n", #option,             \
+              curl_easy_strerror(rc));                                         \
+      goto done;                                                               \
+    }                                                                          \
+  } while (0)
+  SETOPT(CURLOPT_URL, url);
+  SETOPT(CURLOPT_HTTPHEADER, h);
+  SETOPT(CURLOPT_CUSTOMREQUEST, method);
+  SETOPT(CURLOPT_WRITEFUNCTION, cb);
+  SETOPT(CURLOPT_WRITEDATA, out);
+  SETOPT(CURLOPT_CONNECTTIMEOUT, 5L);
+  SETOPT(CURLOPT_TIMEOUT, 20L);
+  SETOPT(CURLOPT_FOLLOWLOCATION, 1L);
+  SETOPT(CURLOPT_MAXREDIRS, 5L);
+  SETOPT(CURLOPT_PROTOCOLS_STR, "http,https");
+  SETOPT(CURLOPT_REDIR_PROTOCOLS_STR,
+         policy.https_seen ? "https" : "http,https");
+  SETOPT(CURLOPT_HEADERFUNCTION, transport_header);
+  SETOPT(CURLOPT_HEADERDATA, &policy);
+  SETOPT(CURLOPT_NOPROXY, no_proxy);
+  SETOPT(CURLOPT_SSLVERSION,
+         (long)(CURL_SSLVERSION_TLSv1_3 | CURL_SSLVERSION_MAX_TLSv1_3));
+  SETOPT(CURLOPT_PROXY_SSLVERSION,
+         (long)(CURL_SSLVERSION_TLSv1_3 | CURL_SSLVERSION_MAX_TLSv1_3));
+  SETOPT(CURLOPT_SSL_EC_CURVES, "X25519MLKEM768");
+  SETOPT(CURLOPT_SSL_CTX_FUNCTION, transport_tls);
+  if (body)
+    SETOPT(CURLOPT_POSTFIELDS, body);
+#undef SETOPT
+
+  rc = curl_easy_perform(c);
+  CURLcode info_rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+  if (!rc)
+    rc = info_rc;
+done:
+  free(no_proxy);
   curl_slist_free_all(h);
   curl_easy_cleanup(c);
   free(url);

@@ -22,7 +22,8 @@ public reader -> GET /<slug> -----------------+
 
 - Go 1.24 or newer.
 - A C compiler (`cc`, `clang`, or `gcc`).
-- libcurl development headers (`libcurl4-openssl-dev` on Debian/Ubuntu).
+- libcurl 7.88+ with the OpenSSL backend, OpenSSL 3.5+ and development headers
+  (`libcurl4-openssl-dev` and `libssl-dev` on Debian Trixie).
 - `curl` for integration checks.
 
 ## Build, check, install
@@ -34,6 +35,9 @@ make clean
 make check
 sudo make install
 ```
+
+`make transport-check` runs injected CLI requests and in-memory TLS handshakes
+without listeners or real credentials.
 
 `make check` builds the CLI, runs Go tests, and runs the shell integration test. `make clean` removes generated `bin/` and local `data/` artifacts.
 
@@ -84,6 +88,19 @@ url=https://domain.net
 token=change-me
 ```
 
+Remote API URLs require HTTPS. The CLI enforces TLS 1.3 and only
+`X25519MLKEM768` key exchange on origins and HTTPS proxies, retaining CA and
+hostname verification. It checks backend/group capability before requests and
+fails on unsupported runtimes or peers, with no classical retry or opt-out.
+A peer offering only classical groups or TLS 1.2 needs an upgrade.
+
+Numeric loopback HTTP (`127.0.0.0/8` or `[::1]`) remains available for local use
+and bypasses proxies. Redirects retain libcurl's method, body and authorization
+handling, with a five-hop limit. Each Location is checked before its connection:
+remote plaintext and any HTTPS-to-HTTP hop are rejected, including a loopback
+HTTP to HTTPS to HTTP chain. Local HTTP redirects remain available before HTTPS.
+The Docker CLI builder and runtime use Debian Trixie for OpenSSL 3.5 support.
+
 Protect that file; the CLI refuses group/world-readable config files:
 
 ```sh
@@ -111,17 +128,21 @@ GET|HEAD /{slug}         public rendered page
 Curl examples:
 
 ```sh
-curl -H "Authorization: Bearer $SPAGES_TOKEN" "$SPAGES_URL/api/status"
-curl -H "Authorization: Bearer $SPAGES_TOKEN" \
+curl --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 -H "Authorization: Bearer $SPAGES_TOKEN" "$SPAGES_URL/api/status"
+curl --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 -H "Authorization: Bearer $SPAGES_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"T","slug":"t","content":"# T"}' \
   "$SPAGES_URL/api/pages"
-curl -X PUT -H "Authorization: Bearer $SPAGES_TOKEN" \
+curl --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 -X PUT -H "Authorization: Bearer $SPAGES_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"title":"T2","content":"# T2"}' \
   "$SPAGES_URL/api/pages/t"
-curl -X DELETE -H "Authorization: Bearer $SPAGES_TOKEN" "$SPAGES_URL/api/pages/t"
+curl --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 -X DELETE -H "Authorization: Bearer $SPAGES_TOKEN" "$SPAGES_URL/api/pages/t"
 ```
+
+These direct curl examples require the same OpenSSL backend/group support and
+an HTTPS `SPAGES_URL` for remote access. They do not follow redirects; use the CLI
+for its URL/redirect guards and HTTPS proxy group enforcement.
 
 Responses are JSON for API routes. Page objects include `slug`, `title`, `url`, `created_at`, and `updated_at`; single-page reads also include `content`. Malformed JSON is `400`, bodies over 1 MiB are `413`, missing pages are `404`, auth failures are `401`, and unsupported methods return `405` with `Allow`. Public HTML responses include a strict CSP, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 
@@ -159,6 +180,31 @@ docker run -p 3090:3090 \
   -e SPAGES_BASE_URL=http://localhost:3090 \
   -v spages-data:/data spages
 ```
+
+The nginx example requires nginx 1.19.4+ linked to OpenSSL 3.5+ with
+`X25519MLKEM768`. It permits only TLS 1.3 and that hybrid group. Before a separately
+authorized rollout, verify the linked library (`nginx -V`), available groups,
+configuration and certificate compatibility. Apply the TLS policy to the default
+server for the listen socket too: protocol selection can precede virtual-host
+selection. Review inherited `ssl_conf_command` directives, which are replaced
+when a server defines its own. Do not append classical groups for older clients;
+those clients require an upgrade. This source example does not change a live
+proxy or prove its negotiated algorithms.
+
+`spagesd` still serves HTTP behind the proxy. Keep backend reachability private;
+the Docker port publishing example requires an operator exposure review before
+remote use. Hybrid KEX protects TLS confidentiality, not certificate authenticity.
+The runtime retains Debian's Mozilla-derived CA bundle; deployed issuers, public
+key sizes, signatures and native trust stores need a separate inventory. Plan
+RSA-3072+/P-384/P-521 as interim certificate replacements where needed, and
+ML-DSA/SLH-DSA certificates or artifact signatures when issuers and verifiers
+support them. No credential, certificate, root or signature is changed here.
+
+The Go module downloader remains a separate build-time gap: Go 1.24 offers
+hybrid TLS but exposes no repository setting for a strict group/version policy.
+Its checksum signed notes use Ed25519 without a compatible PQ switch. Retain
+reviewed `go.sum` SHA-256 hashes and verification while monitoring upstream
+transport and signed-note support. These checks do not remove the TLS gap.
 
 Deployment caveats: this is a single-process file-backed service. Use your reverse proxy for TLS, rate limiting, access logs, and request-size policy. Back up `SPAGES_DATA`; losing it loses the pages.
 

@@ -6,14 +6,14 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN go build -o /out/spagesd ./cmd/spagesd
 
-FROM debian:bookworm-slim AS cli
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libcurl4-openssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM debian:trixie-slim AS cli
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libcurl4-openssl-dev libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY cmd/spages/spages.c ./
-RUN cc -std=c99 -Wall -Wextra -O2 -o /out-spages spages.c -lcurl
+RUN cc -std=c99 -Wall -Wextra -O2 -o /out-spages spages.c -lcurl -lssl -lcrypto
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 curl \
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 curl \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --system --home-dir /data --create-home --shell /usr/sbin/nologin spages
 COPY --from=server /out/spagesd /usr/local/bin/spagesd

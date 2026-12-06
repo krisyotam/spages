@@ -4,7 +4,7 @@ CFLAGS ?= -std=c99 -Wall -Wextra -O2
 GO ?= go
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: all server cli test check format clean install
+.PHONY: all server cli test check transport-check format clean install
 
 all: server cli
 
@@ -14,13 +14,18 @@ server:
 
 cli:
 	mkdir -p bin
-	$(CC) $(CFLAGS) -o bin/spages ./cmd/spages/spages.c -lcurl
+	$(CC) $(CFLAGS) -o bin/spages ./cmd/spages/spages.c -lcurl -lssl -lcrypto
 
 test: cli
 	$(GO) test ./...
 	./tests/integration.sh
 
 check: test
+
+transport-check:
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o bin/transport-check ./tests/transport.c -lcurl -lssl -lcrypto
+	./bin/transport-check
 
 format:
 	gofmt -w ./cmd/spagesd ./internal/server
